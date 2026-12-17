@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { createImpactBuffer } from './ImpactSound.js';
 // RPM range is owned by the engine synth; import it so the 0..1 gear model
 // here and the worklet's normalization can't drift apart.
-import { RPM_IDLE, RPM_MAX } from './EngineWorklet.js';
+import { EngineCore, RPM_IDLE, RPM_MAX } from './EngineWorklet.js';
 
 function remap( value, inMin, inMax, outMin, outMax ) {
 
@@ -144,7 +144,18 @@ export class GameAudio {
 
 		this.initEngine().catch( ( e ) => {
 
-			console.warn( 'Engine synth unavailable:', e );
+			// A browser can allow Web Audio but block loading a separate worklet.
+			// Render one engine loop with the same synth and vary playback speed.
+			const loop = ctx.createBuffer( 1, ctx.sampleRate, ctx.sampleRate );
+			new EngineCore( ctx.sampleRate ).process( loop.getChannelData( 0 ), loop.length, 2400, 0.5 );
+			this.engineLoop = ctx.createBufferSource();
+			this.engineLoop.buffer = loop;
+			this.engineLoop.loop = true;
+			this.engineGain = ctx.createGain();
+			this.engineGain.gain.value = 0;
+			this.engineLoop.connect( this.engineGain );
+			this.engineGain.connect( this.listener.getInput() );
+			this.engineLoop.start();
 
 		} );
 
@@ -229,6 +240,7 @@ export class GameAudio {
 		// rolloff instead of the environment's distance-driven lowpass, and a
 		// light reverb send. It pans with the car but sits a little back.
 		const tone = this.neutralLowpass();
+		this.engineTone = tone;
 		tone.frequency.value = ENGINE_CUTOFF;
 
 		const audio = new THREE.PositionalAudio( this.listener );
@@ -298,40 +310,47 @@ export class GameAudio {
 		// should let RPM fall so downshifts can fire as the car decelerates.
 		const load = THREE.MathUtils.clamp( Math.max( 0, throttle ), 0, 1 );
 
-		const gearWindow = 1 / NUM_GEARS;
-		const gearStart = this.gear * gearWindow;
-		const inGear = THREE.MathUtils.clamp( ( absSpeed - gearStart ) / gearWindow, 0, 1 );
+		if ( this.gearbox ) {
+			this.gearbox( this, dt, Math.abs( speed ), load );
+		} else {
+			const gearWindow = 1 / NUM_GEARS;
+			const gearStart = this.gear * gearWindow;
+			const inGear = THREE.MathUtils.clamp( ( absSpeed - gearStart ) / gearWindow, 0, 1 );
 
-		let targetRpm = inGear * 0.85 + load * 0.2;
-		targetRpm = THREE.MathUtils.clamp( targetRpm, 0, 1.05 );
+			let targetRpm = inGear * 0.85 + load * 0.2;
+			targetRpm = THREE.MathUtils.clamp( targetRpm, 0, 1.05 );
 
-		// Rise rate is deliberately gentle so each gear holds long enough to be
-		// audible given the car's ~1.5s 0→max acceleration curve.
-		const riseRate = 4;
-		const fallRate = 4;
-		const rate = targetRpm > this.rpm ? ( riseRate * ( 0.3 + load ) ) : fallRate;
-		this.rpm = THREE.MathUtils.lerp( this.rpm, targetRpm, Math.min( 1, dt * rate ) );
+			// Rise rate is deliberately gentle so each gear holds long enough to be
+			// audible given the car's ~1.5s 0→max acceleration curve.
+			const riseRate = 4;
+			const fallRate = 4;
+			const rate = targetRpm > this.rpm ? ( riseRate * ( 0.3 + load ) ) : fallRate;
+			this.rpm = THREE.MathUtils.lerp( this.rpm, targetRpm, Math.min( 1, dt * rate ) );
 
-		this.shiftCooldown = Math.max( 0, this.shiftCooldown - dt );
+			this.shiftCooldown = Math.max( 0, this.shiftCooldown - dt );
 
-		if ( this.shiftCooldown === 0 ) {
+			if ( this.shiftCooldown === 0 ) {
 
-			if ( this.rpm > UPSHIFT_RPM && this.gear < NUM_GEARS - 1 && load > 0.1 ) {
+				if ( this.rpm > UPSHIFT_RPM && this.gear < NUM_GEARS - 1 && load > 0.1 ) {
 
-				this.gear ++;
-				this.rpm = 0.45;
-				this.shiftCooldown = SHIFT_COOLDOWN;
+					this.gear ++;
+					this.rpm = 0.45;
+					this.shiftCooldown = SHIFT_COOLDOWN;
 
-			} else if ( this.rpm < DOWNSHIFT_RPM && this.gear > 0 ) {
+				} else if ( this.rpm < DOWNSHIFT_RPM && this.gear > 0 ) {
 
-				this.gear --;
-				this.rpm = 0.78;
-				this.shiftCooldown = SHIFT_COOLDOWN;
+					this.gear --;
+					this.rpm = 0.78;
+					this.shiftCooldown = SHIFT_COOLDOWN;
+
+				}
 
 			}
 
 		}
 
+		const rpm = this.rpm * ( this.pitch ?? 1 );
+		const level = ( this.motorVolume ?? 1 ) * ( this.gearbox && this.shiftCooldown > .22 ? .38 : 1 );
 		const now = this.listener.context.currentTime;
 
 		// Perspective filtering: all sources sit on the car, so one distance
@@ -346,16 +365,21 @@ export class GameAudio {
 
 		}
 
-		if ( this.engineRpmParam ) {
+		if ( this.engineLoop ) {
+
+			this.engineLoop.playbackRate.setTargetAtTime( 0.5 + 2 * rpm, now, 0.04 );
+			this.engineGain.gain.setTargetAtTime( level * ( 0.04 + load * 0.11 ), now, 0.06 );
+
+		} else if ( this.engineRpmParam ) {
 
 			// Cut throttle at the start of each shift so the synth sputters
 			const shifting = this.shiftCooldown > SHIFT_COOLDOWN - SHIFT_CUT;
 
-			this.engineRpmParam.value = RPM_IDLE + ( RPM_MAX - RPM_IDLE ) * this.rpm;
+			this.engineRpmParam.value = RPM_IDLE + ( RPM_MAX - RPM_IDLE ) * rpm;
 			this.engineLoadParam.value = shifting ? 0 : load;
 
 			const targetVol = remap( absSpeed + load * 0.5, 0, 1.5, 0.06, 0.3 );
-			this.engineGain.gain.setTargetAtTime( targetVol, now, 0.08 );
+			this.engineGain.gain.setTargetAtTime( targetVol * level, now, 0.08 );
 
 		}
 
@@ -373,7 +397,7 @@ export class GameAudio {
 
 			}
 
-			this.skidSound.gain.gain.setTargetAtTime( skidVol, now, 0.05 );
+			this.skidSound.gain.gain.setTargetAtTime( skidVol * ( this.effectsVolume ?? 1 ), now, 0.05 );
 
 			const skidPitch = THREE.MathUtils.clamp( Math.abs( speed ), 1, 3 );
 			const curPitch = this.skidSound.getPlaybackRate();
@@ -407,7 +431,7 @@ export class GameAudio {
 
 		const volume = THREE.MathUtils.clamp(
 			remap( impactVelocity, 0, IMPACT_MAX_VELOCITY, 0.01, 1.0 ), 0.01, 1.0 );
-		sound.setVolume( volume );
+		sound.setVolume( volume * ( this.effectsVolume ?? 1 ) );
 
 		// Variation on top of the seeded buffers: pitch jitter per hit,
 		// tone tracks hit strength

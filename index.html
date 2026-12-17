@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="pt-BR">
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
@@ -27,14 +27,19 @@
 		#github-link { top: 12px; right: 12px; padding: 8px; line-height: 0; }
 		#github-link svg { display: block; width: 20px; height: 20px; }
 	</style>
-	<script type="importmap">
-	{
+	<script>
+	const imports = document.createElement('script');
+	imports.type = 'importmap';
+	imports.textContent = JSON.stringify({
 		"imports": {
-			"three": "https://cdn.jsdelivr.net/npm/three@0.185.1/build/three.module.js",
+			"three": new URLSearchParams(location.search).has('map')
+				? "https://cdn.jsdelivr.net/npm/three@0.185.1/build/three.module.js"
+				: "./js/ashford/vendor/three.module.min.js",
 			"three/addons/": "https://cdn.jsdelivr.net/npm/three@0.185.1/examples/jsm/",
 			"crashcat": "https://esm.sh/crashcat@0.0.3"
 		}
-	}
+	});
+	document.head.appendChild(imports);
 	</script>
 </head>
 <body>
@@ -50,6 +55,19 @@
 			link.textContent = 'Edit this track';
 		}
 	</script>
-	<script type="module" src="js/main.js"></script>
+	<script type="module">
+		if ( new URLSearchParams( location.search ).has( 'map' ) ) {
+			import( './js/main.js' );
+		} else {
+			document.querySelectorAll( '.corner-link' ).forEach( link => link.remove() );
+			document.documentElement.lang = 'pt-BR';
+			document.title = 'AutoramaWar | Ashford';
+			import( './js/ashford/Game.js' ).catch( error => {
+				console.error( error );
+				document.body.textContent = 'Falha ao iniciar AutoramaWar. Abra pelo servidor local em um navegador com WebGL 2. ' + error.message;
+				document.body.style.cssText = 'background:#19191b;color:white;padding:2rem';
+			} );
+		}
+	</script>
 </body>
 </html>
